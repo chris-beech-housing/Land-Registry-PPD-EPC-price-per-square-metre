@@ -14,7 +14,7 @@
 # DuckDB version, October 2026, Claude Code: the whole pipeline in one script, in three parts.
 #   Part 1, load: the EPC certificates and the price paid data are read and tidied, and written to the
 #     transactions and epc tables
-#   Part 2, link: Bin's 250 matching rules, then stage 5, the unit signature rule, match transactions to
+#   Part 2, link: Bin's 251 matching rules, then stage 5, the unit signature rule, match transactions to
 #     EPCs and write the casa and casa_rules tables
 #   Part 3, final PPD: one EPC is chosen for each matched transaction, and pp-psqm.csv and the match
 #     percentage graph are written
@@ -42,7 +42,7 @@ ppd_path <- "Data/pp-complete.csv"
 ## Bin Chi's corrections for addresses written differently in the EPCs and the Land Registry PPD
 rulechi_path <- "Data/rulechi.csv"
 
-# Stage 5, the unit signature rule, runs after the 250 rules; FALSE leaves it out
+# Stage 5, the unit signature rule, runs after the 251 rules; FALSE leaves it out
 use_unit_signature_rule <- TRUE
 
 db_path <- "Data/datajournal.duckdb"
@@ -61,7 +61,7 @@ t_start <- Sys.time()
 # rules, their order, their numbers and the tabaN names are those of the retired
 # "3. PPD_EPC_linkage fast.R", so the two can be compared rule by rule. casa differs from that file's
 # only by the corrections to char2end() (see create_macros()) and to rules 244 and 249, and by
-# stage 5: the unit signature rule, which matches some of the transactions the 250 rules leave unmatched
+# stage 5: the unit signature rule, which matches some of the transactions the 251 rules leave unmatched
 # (see unit_signature_rule(); use_unit_signature_rule <- FALSE leaves it out).
 #
 # How the R code maps to a rule() call:
@@ -290,6 +290,7 @@ unit_signature_rule <- function() {
       regexp_replace(upper(s), '([0-9]+)/([A-Z])\\b', '\\1\\2', 'g'),
       '[.''`]', '', 'g'), '[^A-Z0-9]', ' ', 'g'), ' +', ' ', 'g'))
   ")
+  # lambdas are written lambda w: ... (DuckDB 1.3 or later); DuckDB 2.0 refuses the older w -> ...
   run_sql("
     CREATE OR REPLACE TEMP MACRO osig(s) AS list_transform(
       regexp_extract_all(
@@ -297,12 +298,12 @@ unit_signature_rule <- function() {
         '\\b(?:[A-Z]?[0-9]+[A-Z]?|[A-Z]|BASEMENT|LOWER|GROUND|FIRST|SECOND|THIRD|FOURTH|FIFTH|TOP|' ||
         'UPPER|MIDDLE|HALL|ATTIC|GARDEN|REAR|FRONT|PLOT|ANNEX|ANNEXE)\\b'
       ),
-      w -> CASE w WHEN 'UPPER' THEN 'TOP' WHEN 'ANNEXE' THEN 'ANNEX' ELSE w END
+      lambda w: CASE w WHEN 'UPPER' THEN 'TOP' WHEN 'ANNEXE' THEN 'ANNEX' ELSE w END
     )
   ")
   # the unit numbers of a signature, in order
   run_sql("
-    CREATE OR REPLACE TEMP MACRO nums(s) AS list_filter(osig(s), w -> regexp_matches(w, '[0-9]'))
+    CREATE OR REPLACE TEMP MACRO nums(s) AS list_filter(osig(s), lambda w: regexp_matches(w, '[0-9]'))
   ")
   # a cleaned address without the last occurrence of the street and of the locality, as whole words, so a
   # house name such as LOWER LANE COTTAGE keeps its words when the street is LOWER LANE
@@ -322,7 +323,7 @@ unit_signature_rule <- function() {
   run_sql("
     CREATE OR REPLACE TEMP MACRO names(s) AS list_filter(
       regexp_extract_all(upper(s), '\\b[A-Z]{2,}\\b'),
-      w -> w NOT IN (
+      lambda w: w NOT IN (
         'FLAT', 'FLATS', 'APARTMENT', 'APT', 'UNIT', 'ROOM', 'STUDIO', 'MAISONETTE', 'FLOOR', 'AND',
         'AT', 'THE', 'OF', 'NO', 'BASEMENT', 'LOWER', 'GROUND', 'FIRST', 'SECOND', 'THIRD', 'FOURTH',
         'FIFTH', 'TOP', 'UPPER', 'MIDDLE', 'HALL', 'ATTIC', 'GARDEN', 'REAR', 'FRONT', 'PLOT', 'ANNEX',
@@ -401,9 +402,9 @@ unit_signature_rule <- function() {
       AND contains(e.eadd, norm(t.street_used))
       AND osig(strip(e.cadd, t.street_used, t.locality)) = t.psig
       AND list_bool_and(list_transform(
-        t.pnames, w -> contains(norm(strip(e.cadd, t.street_used, t.locality)), w)
+        t.pnames, lambda w: contains(norm(strip(e.cadd, t.street_used, t.locality)), w)
       )) IS NOT FALSE
-      AND list_bool_or(list_transform(e.etypes, et -> type_ok(t.propertytype, et)))
+      AND list_bool_or(list_transform(e.etypes, lambda et: type_ok(t.propertytype, et)))
     GROUP BY t.postcode, t.propertytype, t.paon, t.saon, t.street
   ")
 
@@ -4852,7 +4853,7 @@ run_sql("
   CREATE TEMP TABLE tran_casa_epc AS
   SELECT
     c.transactionid, t.price, CAST(t.dateoftransfer AS DATE) AS dateoftransfer, t.postcode,
-    t.county, t.district, t.propertytype, t.categorytype,
+    t.county, t.district, t.propertytype, t.categorytype, t.oldnew,
     e.id, e.tfarea, e.numberrooms, e.inspectiondate, e.lodgementdate,
     abs(e.inspectiondate - CAST(t.dateoftransfer AS DATE)) AS abs_inspection_diff,
     abs(e.lodgementdate - CAST(t.dateoftransfer AS DATE)) AS abs_lodgement_diff,
@@ -4958,7 +4959,8 @@ dbGetQuery(
 # !is.na(), which is FALSE for NaN; DuckDB would otherwise count NaN as larger than any number.
 # Transactions without a price per square metre are dropped, as in Bin Chi's Data_cleaning.R: a
 # transaction matched to a single EPC keeps it whatever its floor area, and some EPCs have none (the
-# certificates lodged from September 2008 to May 2009)
+# certificates lodged from September 2008 to May 2009). The number of rooms and Old/New (new build)
+# are carried for the Bank of England replication scripts
 run_sql("CREATE TEMP MACRO known(x) AS (x IS NOT NULL AND NOT isnan(x))")
 
 run_sql(sprintf(
@@ -4973,7 +4975,9 @@ run_sql(sprintf(
       tfarea,
       priceper,
       propertytype AS \"Property Type\",
-      categorytype AS \"PPD Category Type\"
+      categorytype AS \"PPD Category Type\",
+      numberrooms,
+      oldnew AS \"Old/New\"
     FROM ppd_fields
     WHERE known(priceper) AND NOT (
       (known(numberrooms) AND numberrooms > 20) OR
